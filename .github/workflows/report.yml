@@ -47,6 +47,16 @@ jobs:
           python build_sales.py
           test ! -e docs/sales/data.json
 
+      - name: Build Outbound daily report (docs/outbound)
+        env:
+          AMO_TOKEN: ${{ secrets.AMO_TOKEN }}
+          REPORT_PASSWORD: ${{ secrets.REPORT_PASSWORD }}
+          REQUIRE_ENCRYPTION: "1"
+        run: |
+          # при ошибке скрипт оставляет прошлый срез и пишет статус в docs/outbound/status.json
+          python build_outbound_daily.py
+          test ! -e docs/outbound/data.json
+
       - uses: actions/upload-pages-artifact@v3
         with:
           path: docs

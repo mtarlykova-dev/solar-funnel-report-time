@@ -1,47 +1,53 @@
 #!/usr/bin/env python3
 """
-Ежедневный отчёт Outbound по менеджерам → Google-таблица «Отчеты Outbound», лист «За день (<мес> <гг>)».
+Ежедневный отчёт Outbound по менеджерам → docs/outbound/data.enc.json (страница docs/outbound/).
 
-Одна строка на дату × менеджера × базу. Метрики считаются по журналу событий amoCRM за день (МСК):
+По каждому дню (МСК) × менеджеру × базе — списки сделок по метрикам из журнала событий amoCRM:
 
   База           поле сделки «Источник»: «Мероприятия» → меро, всё остальное (и пусто) → холод.
   Менеджер       ответственный по сделке.
   Новых          сделки Outbound, созданные в этот день самим ответственным (назначенные кем-то другим не считаются)
                  + сделки, которые ответственный сам вернул в работу из «Отказа» или из другой воронки.
-  Первичные      сделки, где в этот день было исходящее сообщение, а раньше исходящих не было ни разу
+  Первичные      исходящее сообщение менеджера в этот день, а раньше исходящих не было ни разу
                  (ни в сделке, ни в её контактах).
-  Повторные      сделки с исходящим в этот день, у которых исходящие уже были раньше, и сделка на начало дня
-                 стояла на раннем этапе («Холодная база» / «Выход на ЛПР»). Те, с кем идут переговоры, не считаются.
-  Ответили       сделки с входящим сообщением в этот день, стоявшие на начало дня на раннем этапе
-                 (сюда попадают все ответы: отказы, «давайте позже», «интересно»).
-  Проявили инт.  сделки, которые в этот день перешли с раннего этапа на любой этап дальше (кроме «Отказа»).
+  Повторные      исходящее менеджера в этот день, исходящие уже были раньше, и сделка на начало дня стояла
+                 на раннем этапе («Холодная база» / «Выход на ЛПР»). Те, с кем идут переговоры, не считаются.
+  Ответили       входящее сообщение в этот день по сделке, стоявшей на начало дня на раннем этапе
+                 (все ответы: отказы, «давайте позже», «интересно»).
+  Проявили инт.  переход в этот день с раннего этапа на любой этап дальше (кроме «Отказа»).
   Встреча назн., проведена, КП, договор, активация, пополнение, оплата —
-                 сделки, которые в этот день ВПЕРВЫЕ попали на этот этап (повторные заходы не считаются).
-  Сумма оплаты   бюджет сделок, попавших на этап оплаты.
-  Отказы         сделки, перешедшие в «Отказ» (закрыто и не реализовано) в этот день.
+                 сделка в этот день ВПЕРВЫЕ попала на этап (повторные заходы не считаются).
+  Отказы         переход в «Отказ» в этот день.
 
-Запуск:
-  AMO_TOKEN=... SHEET_WEBHOOK=... SHEET_SECRET=... python build_outbound_daily.py            # за вчера
-  python build_outbound_daily.py --date 03.12.2026                                         # за дату
-  python build_outbound_daily.py --date 01.12.2026 --to 03.12.2026                         # за период
-  python build_outbound_daily.py --date 03.12.2026 --dry-run                               # только показать
+Каждая сделка в каждой метрике считается один раз за день. Сообщения роботов/салесботов (created_by = 0) —
+не касания менеджера.
+
+Инкрементально: прошлый срез берётся с сайта (расшифровывается тем же паролем), пересчитываются
+последние RECALC_DAYS дней и дни, которых в срезе нет. Сегодняшний день — неполный.
+
+Запуск: AMO_TOKEN=... REPORT_PASSWORD=... python build_outbound_daily.py [--full] [--from 2026-11-01]
 """
 
 import argparse
+import base64
+import bisect
 import json
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+import traceback
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
-from build_report import api, paginate, load_users, norm
+from build_report import api, paginate, load_users, norm, ENC_ITER
 
 PIPELINE_ID = int(os.environ.get("OUTBOUND_PIPELINE_ID") or 10358098)
+FROM = os.environ.get("OUTBOUND_FROM") or "2026-11-01"
+RECALC_DAYS = 3
 SOURCE_FIELD = "Источник"
-EVENTS_VALUE = "мероприят"                      # значение «Источника», которое считается базой «Мероприятия»
-EARLY_STAGES = ["Холодная база", "Выход на ЛПР"]  # ранние этапы: до них — «интерес» ещё не проявлен
-# Метрика → ключевое слово в названии этапа. Если подходит несколько этапов — берётся первый по порядку воронки.
+EVENTS_VALUE = "мероприят"                        # значение «Источника» для базы «Мероприятия»
+EARLY_STAGES = ["Холодная база", "Выход на ЛПР"]  # ранние этапы — интерес ещё не проявлен
+# Метрика → ключевое слово в названии этапа. Если подходит несколько — берётся первый по порядку воронки.
 STAGE_METRICS = [
     ("meet_set", "назнач"),
     ("meet_done", "проведен"),
@@ -51,23 +57,23 @@ STAGE_METRICS = [
     ("topup", "пополн"),
     ("payment", "оплат"),
 ]
-# Какие события считаются перепиской. Типы берутся из /events/types по этим подстрокам.
-TOUCH_KINDS = ("chat_message", "mail", "sms")
+TOUCH_KINDS = ("chat_message", "mail", "sms")     # какие события считаются перепиской
 TOUCH_FALLBACK = (["incoming_chat_message"], ["outgoing_chat_message"])
-
-METRICS = ["new", "first", "repeat", "replied", "interest", "meet_set", "meet_done", "kp", "contract",
-           "activation", "topup", "payment", "lost", "pay_sum"]
 LABELS = {
     "new": "Заведено новых", "first": "Первичных уникальных", "repeat": "Повторных уникальных",
     "replied": "Ответили", "interest": "Проявили интерес", "meet_set": "Назначили встречу",
-    "meet_done": "Провели встречу", "kp": "Отправили КП", "contract": "Отправили договор",
+    "meet_done": "Провели встречу", "kp": "Отправили КП", "contract": "Договор",
     "activation": "Активация", "topup": "Пополнение", "payment": "Оплата", "lost": "Отказы",
-    "pay_sum": "Сумма оплаты",
 }
-TEXT_METRICS = ["new", "first", "repeat", "replied", "interest", "meet_set", "meet_done", "kp", "lost"]
 
 MSK = timezone(timedelta(hours=3))
 LOST, WON = 143, 142
+ROOT = os.path.dirname(os.path.abspath(__file__))
+OUT_DIR = os.path.join(ROOT, "docs", "outbound")
+ENC_OUT = os.path.join(OUT_DIR, "data.enc.json")
+STATUS_OUT = os.path.join(OUT_DIR, "status.json")
+PREV_URL = os.environ.get("OUTBOUND_PREV_URL",
+                          "https://mtarlykova-dev.github.io/solar-funnel-report-time/outbound/data.enc.json")
 
 
 # ── структура воронки ─────────────────────────────────────────────────────────
@@ -81,30 +87,31 @@ def load_structure():
     for nm in EARLY_STAGES:
         found = [s for s in statuses if norm(s["name"]) == norm(nm)]
         if not found:
-            sys.exit(f"В воронке нет этапа «{nm}» — поправьте EARLY_STAGES")
+            raise RuntimeError(f"В воронке нет этапа «{nm}» — поправьте EARLY_STAGES")
         early.update(s["id"] for s in found)
 
-    stage_of = {}
+    stage_of, mapping = {}, {}
     for metric, kw in STAGE_METRICS:
         found = [s for s in statuses if kw in norm(s["name"]) and s["id"] not in {LOST, WON} | early]
         if not found and metric == "payment":
             found = [s for s in statuses if s["id"] == WON]
         if not found:
-            sys.exit(f"Нет этапа для «{LABELS[metric]}» (ищу «{kw}») — поправьте STAGE_METRICS")
+            raise RuntimeError(f"Нет этапа для «{LABELS[metric]}» (ищу «{kw}») — поправьте STAGE_METRICS")
         if len(found) > 1:
             print(f"  ! «{LABELS[metric]}»: подходит несколько этапов "
                   f"({', '.join(s['name'] for s in found)}), беру первый")
         stage_of[found[0]["id"]] = metric
-        print(f"  {LABELS[metric]:<18} ← этап «{found[0]['name']}»")
+        mapping[metric] = found[0]["name"]
+        print(f"  {LABELS[metric]:<20} ← этап «{found[0]['name']}»")
 
     fields = list(paginate("/leads/custom_fields", {"limit": 250}, "custom_fields"))
     src = [f for f in fields if norm(f["name"]) == norm(SOURCE_FIELD)]
     if not src:
-        sys.exit(f"Нет поля сделки «{SOURCE_FIELD}»")
-    if len(src) > 1:
-        print(f"  ! полей «{SOURCE_FIELD}» несколько ({[f['id'] for f in src]}), беру первое")
-    print(f"  Поле «{SOURCE_FIELD}»: id {src[0]['id']}")
-    return {"early": early, "stage_of": stage_of, "source_fid": src[0]["id"]}
+        raise RuntimeError(f"Нет поля сделки «{SOURCE_FIELD}»")
+    print(f"  Поле «{SOURCE_FIELD}»: id {src[0]['id']}" + (f" (полей с таким именем {len(src)}, беру первое)"
+                                                         if len(src) > 1 else ""))
+    return {"early": early, "stage_of": stage_of, "source_fid": src[0]["id"], "mapping": mapping,
+            "pipeline": pipe["name"], "early_names": [s["name"] for s in statuses if s["id"] in early]}
 
 
 def touch_types():
@@ -131,8 +138,7 @@ def events(types, t_from, t_to, entity=None, entity_ids=None, limit=100, one_pag
         params.append(("filter[entity][]", entity))
         params += [("filter[entity_id][]", i) for i in entity_ids]
     if one_page:
-        data = api("/events", params)
-        return (data or {}).get("_embedded", {}).get("events", [])
+        return ((api("/events", params) or {}).get("_embedded", {}).get("events", []))
     return list(paginate("/events", params, "events"))
 
 
@@ -156,30 +162,37 @@ def by_ids(path, key, ids, with_=None):
 
 
 def had_before(entity, eid, types, t0):
-    """Было ли хоть одно событие этих типов до начала дня (одна страница, limit=1)."""
     return bool(events(types, 0, t0 - 1, entity, [eid], limit=1, one_page=True))
 
 
-# ── расчёт одного дня ─────────────────────────────────────────────────────────
+def day_start(d):
+    return int(datetime(d.year, d.month, d.day, tzinfo=MSK).timestamp())
 
-def build_day(day, st, inc_types, out_types, users, now):
-    t0 = int(datetime(day.year, day.month, day.day, tzinfo=MSK).timestamp())
-    t1 = t0 + 86400
+
+def dkey(ts):
+    return datetime.fromtimestamp(ts, MSK).strftime("%Y-%m-%d")
+
+
+# ── расчёт периода ────────────────────────────────────────────────────────────
+
+def build_range(d0, d1, st, inc_types, out_types, users, now):
+    """Метрики за дни d0..d1 включительно → ({день: [строки]}, {сделка: инфо})."""
+    t_start, t_end = day_start(d0), day_start(d1) + 86400
     early, stage_of, pid = st["early"], st["stage_of"], PIPELINE_ID
 
-    # смены этапов: с начала дня до текущего момента — чтобы восстановить этап на начало дня
-    s_ev = [e for e in events(["lead_status_changed"], t0, now) if e.get("entity_type") in ("lead", "leads")]
-    day_s = [e for e in s_ev if e["created_at"] < t1]
-    touches = events(inc_types + out_types, t0, t1 - 1)
-    created = [l for l in paginate("/leads", [("limit", 250), ("filter[pipeline_id][]", pid),
-                                              ("filter[created_at][from]", t0),
-                                              ("filter[created_at][to]", t1 - 1)], "leads")]
-    print(f"{day:%d.%m.%Y}: смен этапа {len(day_s)}, сообщений {len(touches)}, создано сделок {len(created)}")
+    s_ev = sorted((e for e in events(["lead_status_changed"], t_start, now)
+                   if e.get("entity_type") in ("lead", "leads")), key=lambda e: e["created_at"])
+    rng_s = [e for e in s_ev if e["created_at"] < t_end]
+    touches = events(inc_types + out_types, t_start, t_end - 1)
+    created = list(paginate("/leads", [("limit", 250), ("filter[pipeline_id][]", pid),
+                                       ("filter[created_at][from]", t_start),
+                                       ("filter[created_at][to]", t_end - 1)], "leads"))
+    print(f"{d0:%d.%m.%Y}–{d1:%d.%m.%Y}: смен этапа {len(rng_s)}, сообщений {len(touches)}, "
+          f"создано сделок {len(created)}")
 
-    # сообщения в контактах → сделки этих контактов
     c_ids = {e["entity_id"] for e in touches if e.get("entity_type") in ("contact", "contacts")}
     contacts = by_ids("/contacts", "contacts", c_ids, "leads") if c_ids else {}
-    lead_ids = {e["entity_id"] for e in day_s} | {l["id"] for l in created} | \
+    lead_ids = {e["entity_id"] for e in rng_s} | {l["id"] for l in created} | \
                {e["entity_id"] for e in touches if e.get("entity_type") in ("lead", "leads")}
     for c in contacts.values():
         lead_ids |= {x["id"] for x in c.get("_embedded", {}).get("leads", [])}
@@ -187,9 +200,9 @@ def build_day(day, st, inc_types, out_types, users, now):
     for l in created:
         leads.setdefault(l["id"], l)
 
-    in_day_pipe = {e["entity_id"] for e in day_s
-                   if pid in (status_of(e.get("value_after"))[0], status_of(e.get("value_before"))[0])}
-    ours = {i: l for i, l in leads.items() if l.get("pipeline_id") == pid or i in in_day_pipe}
+    in_pipe = {e["entity_id"] for e in rng_s
+               if pid in (status_of(e.get("value_after"))[0], status_of(e.get("value_before"))[0])}
+    ours = {i: l for i, l in leads.items() if l.get("pipeline_id") == pid or i in in_pipe}
 
     def contact_lead(cid):
         ls = [ours[x["id"]] for x in contacts.get(cid, {}).get("_embedded", {}).get("leads", []) if x["id"] in ours]
@@ -198,158 +211,225 @@ def build_day(day, st, inc_types, out_types, users, now):
         ls.sort(key=lambda l: (l.get("status_id") not in (WON, LOST), l.get("updated_at", 0)), reverse=True)
         return ls[0]["id"]
 
-    # этап на начало дня
-    first_ev = {}
-    for e in sorted(s_ev, key=lambda e: e["created_at"]):
-        first_ev.setdefault(e["entity_id"], e)
+    # этап сделки на момент ts: value_before первой смены этапа после ts, иначе текущий
+    ev_by = {}
+    for e in s_ev:
+        ev_by.setdefault(e["entity_id"], []).append(e)
+    ev_ts = {lid: [e["created_at"] for e in lst] for lid, lst in ev_by.items()}
 
-    def early_at_start(lid):
+    def early_at(lid, ts):
         l = ours[lid]
-        if l.get("created_at", 0) >= t0:
+        if l.get("created_at", 0) >= ts:
             return True
-        e = first_ev.get(lid)
-        p, s = status_of(e["value_before"]) if e else (l.get("pipeline_id"), l.get("status_id"))
+        lst = ev_by.get(lid, [])
+        i = bisect.bisect_left(ev_ts.get(lid, []), ts)
+        p, s = status_of(lst[i]["value_before"]) if i < len(lst) else (l.get("pipeline_id"), l.get("status_id"))
         return p == pid and s in early
 
-    res = {}   # lid → set(metrics)
-    add = lambda lid, m: res.setdefault(lid, set()).add(m)
+    res = {}   # день → сделка → метрики
+
+    def add(ts, lid, m):
+        res.setdefault(dkey(ts), {}).setdefault(lid, set()).add(m)
 
     # новые
     for l in created:
         if l["id"] in ours and l.get("created_by") and l["created_by"] == l.get("responsible_user_id"):
-            add(l["id"], "new")
-    for e in day_s:
-        lid = e["entity_id"]
-        if lid not in ours:
-            continue
-        ap, as_ = status_of(e.get("value_after"))
-        bp, bs = status_of(e.get("value_before"))
-        if ap == pid and as_ not in (WON, LOST) and (bs == LOST or bp != pid) \
-                and e.get("created_by") and e["created_by"] == ours[lid].get("responsible_user_id"):
-            add(lid, "new")
+            add(l["created_at"], l["id"], "new")
 
     # переписка
-    out_day, inc_day = set(), set()
+    out_any, out_mgr, inc_ev = {}, {}, {}
     for e in touches:
         lid = e["entity_id"] if e.get("entity_type") in ("lead", "leads") else contact_lead(e["entity_id"])
         if lid not in ours:
             continue
+        ts = e["created_at"]
         if e["type"] in out_types:
-            if e.get("created_by"):            # 0 — робот / салесбот
-                out_day.add(lid)
+            out_any[lid] = min(out_any.get(lid, ts), ts)
+            if e.get("created_by"):                      # 0 — робот / салесбот
+                out_mgr.setdefault(lid, set()).add(dkey(ts))
         else:
-            inc_day.add(lid)
-    for lid in out_day:
+            inc_ev.setdefault(lid, set()).add(dkey(ts))
+    for lid, days in out_mgr.items():
         cts = [c["id"] for c in ours[lid].get("_embedded", {}).get("contacts", [])]
-        before = had_before("lead", lid, out_types, t0) or any(had_before("contact", c, out_types, t0) for c in cts)
-        if not before:
-            add(lid, "first")
-        elif early_at_start(lid):
-            add(lid, "repeat")
-    for lid in inc_day:
-        if early_at_start(lid):
-            add(lid, "replied")
+        prior = had_before("lead", lid, out_types, t_start) or \
+            any(had_before("contact", c, out_types, t_start) for c in cts)
+        for dk in days:
+            ts = day_start(date.fromisoformat(dk))
+            if not prior and out_any[lid] >= ts:
+                add(ts, lid, "first")
+            elif early_at(lid, ts):
+                add(ts, lid, "repeat")
+    for lid, days in inc_ev.items():
+        for dk in days:
+            ts = day_start(date.fromisoformat(dk))
+            if early_at(lid, ts):
+                add(ts, lid, "replied")
 
     # этапы
-    entered = {}
-    for e in day_s:
-        lid = e["entity_id"]
+    need_hist = {e["entity_id"] for e in rng_s if e["entity_id"] in ours
+                 and status_of(e.get("value_after"))[1] in stage_of
+                 and status_of(e.get("value_after"))[0] == pid}
+    seen = {}
+    for lid in need_hist:
+        seen[lid] = {status_of(e.get("value_after"))[1]
+                     for e in events(["lead_status_changed"], 0, t_start - 1, "lead", [lid])
+                     if status_of(e.get("value_after"))[0] == pid}
+    for e in rng_s:
+        lid, ts = e["entity_id"], e["created_at"]
         if lid not in ours:
             continue
         ap, as_ = status_of(e.get("value_after"))
         bp, bs = status_of(e.get("value_before"))
         if ap != pid:
             continue
+        resp = ours[lid].get("responsible_user_id")
+        if as_ not in (WON, LOST) and (bs == LOST or bp != pid) and e.get("created_by") and e["created_by"] == resp:
+            add(ts, lid, "new")
         if as_ == LOST:
-            add(lid, "lost")
+            add(ts, lid, "lost")
         elif bp == pid and bs in early and as_ not in early:
-            add(lid, "interest")
+            add(ts, lid, "interest")
         if as_ in stage_of:
-            entered.setdefault(lid, set()).add(as_)
-    for lid, sts in entered.items():
-        prev = set()
-        for e in events(["lead_status_changed"], 0, t0 - 1, "lead", [lid]):
-            p, s = status_of(e.get("value_after"))
-            if p == pid:
-                prev.add(s)
-        for s in sts - prev:
-            add(lid, stage_of[s])
+            s = seen.setdefault(lid, set())
+            if as_ not in s:
+                add(ts, lid, stage_of[as_])
+                s.add(as_)
 
-    # свод по менеджеру × базе
-    rows = {}
-    for lid, ms in res.items():
-        l = ours[lid]
-        src = ""
-        for f in l.get("custom_fields_values") or []:
-            if f.get("field_id") == st["source_fid"]:
-                src = " ".join(str(v.get("value", "")) for v in f.get("values") or [])
-        base = "меро" if EVENTS_VALUE in norm(src) else "холод"
-        mgr = users.get(l.get("responsible_user_id"), str(l.get("responsible_user_id"))) \
-            .replace(" (деактивирован)", "").strip()
-        r = rows.setdefault((mgr, base), {m: 0 for m in METRICS})
-        for m in ms:
-            r[m] += 1
-        if "payment" in ms:
-            r["pay_sum"] += l.get("price") or 0
-    return [{"manager": m, "base": b, "values": v} for (m, b), v in sorted(rows.items())]
-
-
-def text_report(day, rows):
-    out = []
-    for mgr in sorted({r["manager"] for r in rows}):
-        v = {r["base"]: r["values"] for r in rows if r["manager"] == mgr}
-        g = lambda b, m: v.get(b, {}).get(m, 0)
-        lines = [f"{mgr} — {day:%d.%m.%Y}"]
-        lines += [f"{LABELS[m]}: {g('меро', m)} меро, {g('холод', m)} холод" for m in TEXT_METRICS]
-        out.append("\n".join(lines))
-    return "\n\n".join(out)
+    # свод: день → менеджер × база → метрика → [сделки]
+    info, days_out = {}, {}
+    for dk, per in res.items():
+        rows = {}
+        for lid, ms in per.items():
+            l = ours[lid]
+            src = ""
+            for f in l.get("custom_fields_values") or []:
+                if f.get("field_id") == st["source_fid"]:
+                    src = " ".join(str(v.get("value", "")) for v in f.get("values") or [])
+            base = "m" if EVENTS_VALUE in norm(src) else "c"
+            mgr = users.get(l.get("responsible_user_id"), str(l.get("responsible_user_id"))) \
+                .replace(" (деактивирован)", "").strip()
+            r = rows.setdefault((mgr, base), {})
+            for m in ms:
+                r.setdefault(m, []).append(lid)
+            info[str(lid)] = [(l.get("name") or "").strip(), l.get("price") or 0]
+        days_out[dk] = [{"m": m, "b": b, "v": {k: sorted(v) for k, v in vv.items()}}
+                        for (m, b), vv in sorted(rows.items())]
+    for i in range((d1 - d0).days + 1):                 # пустые дни тоже храним, чтобы не пересчитывать
+        days_out.setdefault((d0 + timedelta(i)).isoformat(), [])
+    return days_out, info
 
 
-def send(day, rows):
-    url, secret = os.environ.get("SHEET_WEBHOOK"), os.environ.get("SHEET_SECRET", "")
-    if not url:
-        print("SHEET_WEBHOOK не задан — в таблицу не пишу")
-        return
-    r = requests.post(url, json={"secret": secret, "date": f"{day:%d.%m.%Y}", "rows": rows}, timeout=120)
+# ── шифрование и прошлый срез ─────────────────────────────────────────────────
+
+def _key(password, salt, it):
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    from cryptography.hazmat.primitives import hashes
+    return PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=it).derive(password.encode())
+
+
+def encrypt(obj, password):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    salt, iv = os.urandom(16), os.urandom(12)
+    b64 = lambda b: base64.b64encode(b).decode()
+    return {"v": 1, "iter": ENC_ITER, "salt": b64(salt), "iv": b64(iv),
+            "ct": b64(AESGCM(_key(password, salt, ENC_ITER)).encrypt(iv, raw, None))}
+
+
+def decrypt(enc, password):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    d = lambda s: base64.b64decode(s)
+    key = _key(password, d(enc["salt"]), enc["iter"])
+    return json.loads(AESGCM(key).decrypt(d(enc["iv"]), d(enc["ct"]), None))
+
+
+def load_prev(password):
     try:
-        ans = r.json()
-    except ValueError:
-        sys.exit(f"Таблица ответила не JSON ({r.status_code}): {r.text[:300]}")
-    if not ans.get("ok"):
-        sys.exit(f"Таблица вернула ошибку: {ans}")
-    print(f"  → лист «{ans.get('sheet')}»: обновлено {ans.get('updated', 0)}, добавлено {ans.get('added', 0)}")
+        r = requests.get(PREV_URL, timeout=30)
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        enc = r.json()
+        return decrypt(enc, password) if password and "ct" in enc else enc
+    except Exception as e:
+        print(f"  прошлый срез недоступен ({e.__class__.__name__}: {e}) — считаю всё заново")
+        return None
 
 
-def parse_date(s):
-    return datetime.strptime(s.strip(), "%d.%m.%Y").date()
+def write_status(ok, msg):
+    with open(STATUS_OUT, "w", encoding="utf-8") as fh:
+        json.dump({"ok": ok, "at": datetime.now(MSK).strftime("%d.%m.%Y %H:%M"), "message": msg}, fh,
+                  ensure_ascii=False)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--date", help="ДД.ММ.ГГГГ (по умолчанию — вчера по МСК)")
-    ap.add_argument("--to", help="ДД.ММ.ГГГГ — конец периода включительно")
-    ap.add_argument("--dry-run", action="store_true", help="не писать в таблицу")
-    a = ap.parse_args()
+# ── main ──────────────────────────────────────────────────────────────────────
 
+def build(full, from_):
+    password = os.environ.get("REPORT_PASSWORD", "")
     now_dt = datetime.now(MSK)
-    d0 = parse_date(a.date) if a.date else (now_dt - timedelta(days=1)).date()
-    d1 = parse_date(a.to) if a.to else d0
-    if d1 < d0 or d1 >= now_dt.date() + timedelta(days=1):
-        sys.exit("Неверный период")
+    today = now_dt.date()
+    d_from = date.fromisoformat(from_)
+    prev = None if full else load_prev(password)
+    if prev and prev.get("from") != from_:
+        prev = None
+    have = set((prev or {}).get("days", {}))
+    all_days = [d_from + timedelta(i) for i in range((today - d_from).days + 1)]
+    todo = [d for d in all_days if d.isoformat() not in have or (today - d).days < RECALC_DAYS]
+    d0 = min(todo)
+    print(f"Пересчитываю {d0:%d.%m.%Y}–{today:%d.%m.%Y} (в прошлом срезе дней: {len(have)})")
 
     st = load_structure()
     inc, out = touch_types()
     print(f"Входящие: {', '.join(inc)}; исходящие: {', '.join(out)}")
     users = load_users()
-    now = int(now_dt.timestamp())
+    days, info = build_range(d0, today, st, inc, out, users, int(now_dt.timestamp()))
 
-    day = d0
-    while day <= d1:
-        rows = build_day(day, st, inc, out, users, now)
-        print(text_report(day, rows) or "  активности нет")
-        if not a.dry_run and rows:
-            send(day, rows)
-        day += timedelta(days=1)
+    keep = {k: v for k, v in (prev or {}).get("days", {}).items() if k < d0.isoformat()}
+    keep.update(days)
+    leads = dict((prev or {}).get("leads", {}))
+    leads.update(info)
+    used = {str(i) for rows in keep.values() for r in rows for ids in r["v"].values() for i in ids}
+    return {
+        "generated": now_dt.strftime("%d.%m.%Y %H:%M"), "today": today.isoformat(), "from": from_,
+        "pipeline": st["pipeline"], "pipeline_id": PIPELINE_ID, "labels": LABELS,
+        "stages": st["mapping"], "early": st["early_names"],
+        "days": dict(sorted(keep.items())), "leads": {k: v for k, v in leads.items() if k in used},
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--full", action="store_true", help="пересчитать всё с начала, без прошлого среза")
+    ap.add_argument("--from", dest="from_", default=FROM, help="ГГГГ-ММ-ДД — с какого дня вести отчёт")
+    a = ap.parse_args()
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    password = os.environ.get("REPORT_PASSWORD", "")
+    if not password and os.environ.get("REQUIRE_ENCRYPTION") == "1":
+        sys.exit("Не задан REPORT_PASSWORD — публикация без шифрования запрещена")
+    try:
+        data = build(a.full, a.from_)
+    except Exception as e:
+        traceback.print_exc()
+        msg = f"{e.__class__.__name__}: {e}"[:300]
+        print(f"! Отчёт Outbound не обновлён: {msg}. Оставляю прошлый срез.")
+        try:
+            r = requests.get(PREV_URL, timeout=30)
+            r.raise_for_status()
+            with open(ENC_OUT, "wb") as fh:
+                fh.write(r.content)
+            write_status(False, f"Последнее обновление не завершилось ({msg}). Показан прошлый срез.")
+        except Exception as e2:
+            write_status(False, f"Обновление не завершилось ({msg}), прошлый срез недоступен ({e2.__class__.__name__}).")
+        return
+    if password:
+        with open(ENC_OUT, "w", encoding="utf-8") as fh:
+            json.dump(encrypt(data, password), fh)
+    else:
+        with open(os.path.join(OUT_DIR, "data.json"), "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+    write_status(True, "Обновление завершено")
+    print(f"Готово: дней {len(data['days'])}, сделок {len(data['leads'])} → {OUT_DIR}")
 
 
 if __name__ == "__main__":

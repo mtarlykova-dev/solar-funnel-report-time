@@ -51,6 +51,7 @@ jobs:
         env:
           AMO_TOKEN: ${{ secrets.AMO_TOKEN }}
           REPORT_PASSWORD: ${{ secrets.REPORT_PASSWORD }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # необязательно: без ключа рекомендации по правилам
           REQUIRE_ENCRYPTION: "1"
         run: |
           # при ошибке скрипт оставляет прошлый срез и пишет статус в docs/outbound/status.json

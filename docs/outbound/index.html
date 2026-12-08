@@ -228,6 +228,14 @@ td.n,th.n{text-align:right}
 .txt{background:var(--surface-2);border-radius:12px;padding:12px 14px;position:relative}
 .txt pre{margin:0;font:13px/1.55 Manrope,system-ui,sans-serif;white-space:pre-wrap}
 .txt .btn2{position:absolute;top:10px;right:10px;font-size:12px;padding:4px 10px}
+.bad{color:var(--crit);font-weight:700}
+.ok{color:#11a35a;font-weight:700}
+.mt td.pl{color:var(--text-3);font-size:12px}
+.recs{margin:0;padding-left:20px}
+.recs li{margin:6px 0}
+.src{display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:1px 8px;background:var(--tag-bg);color:var(--tag-tx);margin-left:6px;vertical-align:middle}
+.dfil{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 12px}
+.mt tr.avg td{color:var(--text-2);font-style:italic}
 .today{display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:1px 8px;background:#fff4d6;color:#7a5a00;margin-left:6px}
 </style>
 </head>
@@ -264,19 +272,34 @@ td.n,th.n{text-align:right}
   <div class="kpis k6" id="kpis"></div>
 
   <section class="card">
+    <h2>Рекомендации руководителю <span class="src" id="recSrc"></span></h2>
+    <p class="hint" id="recHint"></p>
+    <ul class="recs" id="recs"></ul>
+  </section>
+
+  <section class="card">
+    <h2>План и прогноз</h2>
+    <p class="hint" id="planHint"></p>
+    <div class="tbl-wrap"><table class="mt" id="pt"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Конверсии</h2>
+    <p class="hint">За выбранный период. Красным — ниже плана.</p>
+    <div class="tbl-wrap"><table class="mt" id="ct"></table></div>
+  </section>
+
+  <section class="card">
     <div class="card-head"><div><h2>Отчёт по менеджерам</h2><p class="hint" id="mtHint">Нажмите на число — откроется список сделок со ссылками в amoCRM.</p></div></div>
     <div class="tbl-wrap"><table class="mt" id="mt"></table></div>
     <div class="drill" id="drill" hidden></div>
   </section>
 
-  <section class="card">
-    <div class="card-head"><div><h2>Текст отчёта</h2><p class="hint">В формате, который менеджеры присылают в тред.</p></div></div>
-    <div class="txts" id="txts"></div>
-  </section>
 
   <section class="card">
     <h2>По дням</h2>
-    <p class="hint">Одна строка на день × менеджера × базу.</p>
+    <p class="hint">Одна строка на день × менеджера × базу. Внизу — итого и среднее в рабочий день за выбранный период.</p>
+    <div class="dfil"><label class="f">Менеджер <select id="dMgr"></select></label><label class="f">База <select id="dBase"><option value="">Все</option><option value="m">Мероприятия</option><option value="c">Холодная база</option></select></label></div>
     <div class="tbl-wrap"><table class="mt" id="dt"></table></div>
   </section>
 
@@ -345,6 +368,9 @@ function start(d){
   $("status").hidden=false;
   const mgrs=[...new Set(Object.values(D.days).flat().map(r=>r.m))].sort((a,b)=>a.localeCompare(b,"ru"));
   $("fMgr").innerHTML=`<option value="">Все</option>`+mgrs.map(m=>`<option>${esc(m)}</option>`).join("");
+  $("dMgr").innerHTML=$("fMgr").innerHTML;
+  ["dMgr","dBase"].forEach(id=>$(id).onchange=()=>days(rowsIn()));
+  recs();
   $("fFrom").min=$("fTo").min=D.from; $("fFrom").max=$("fTo").max=D.today;
   document.querySelectorAll("#preset button").forEach(b=>b.onclick=()=>preset(b.dataset.p));
   ["fFrom","fTo","fMgr"].forEach(id=>$(id).onchange=()=>{ markPreset(null); SEL=null; render(); });
@@ -393,41 +419,93 @@ function render(){
 
   // таблица менеджеры × база
   const mgrs=[...new Set(rows.map(r=>r.m))].sort((a,b)=>a.localeCompare(b,"ru"));
-  const cols=[]; mgrs.forEach(m=>BASES.forEach(([b,bl])=>cols.push({m,b,bl})));
-  if(mgrs.length>1) BASES.forEach(([b,bl])=>cols.push({m:"",b,bl,all:1}));
-  const pred=c=>r=>(!c.m||r.m===c.m)&&r.b===c.b;
+  const groups=mgrs.map(m=>({m,name:m})); if(mgrs.length>1) groups.push({m:"",name:"Все",all:1});
+  const cols=[]; groups.forEach(g=>{ BASES.forEach(([b,bl],i)=>cols.push({m:g.m,b,bl,all:g.all,first:i===0})); cols.push({m:g.m,b:"",bl:"всего",all:g.all,tot:1}); });
+  const pred=c=>r=>(!c.m||r.m===c.m)&&(!c.b||r.b===c.b);
   const cell=(met,c)=>{ const n=cnt(rows,met,pred(c)); const key=met+"|"+c.m+"|"+c.b;
     return n?`<span class="num${SEL===key?" sel":""}" data-k="${esc(key)}">${nf(n)}</span>`:`<span class="z">0</span>`; };
-  let h=`<thead><tr><th></th>`+mgrs.map(m=>`<th class="grp gap" colspan="2">${esc(m)}</th>`).join("")+(mgrs.length>1?`<th class="grp gap" colspan="2">Все</th>`:"")+`</tr>`+
-    `<tr><th>Метрика</th>`+cols.map((c,i)=>`<th class="n sub${i%2===0?" gap":""}">${c.bl}</th>`).join("")+`</tr></thead><tbody>`;
-  if(!cols.length) h+=`<tr><td class="empty">За выбранный период активности нет</td></tr>`;
+  const cls=c=>`n${c.first?" gap":""}${c.all||c.tot?" all":""}`;
+  let h=`<thead><tr><th></th>`+groups.map(g=>`<th class="grp gap" colspan="3">${esc(g.name)}</th>`).join("")+`</tr>`+
+    `<tr><th>Метрика</th>`+cols.map(c=>`<th class="sub ${cls(c)}">${c.bl}</th>`).join("")+`</tr></thead><tbody>`;
+  if(!mgrs.length) h+=`<tr><td class="empty">За выбранный период активности нет</td></tr>`;
   else{
-    for(const met of M) h+=`<tr${met==="lost"?' class="sep"':""}><td class="lbl">${esc(D.labels[met])}</td>`+cols.map((c,i)=>`<td class="n${i%2===0?" gap":""}${c.all?" all":""}">${cell(met,c)}</td>`).join("")+`</tr>`;
-    h+=`<tr><td class="lbl">Сумма оплат</td>`+cols.map((c,i)=>{const s=paySum(rows,pred(c)); return `<td class="n${i%2===0?" gap":""}">${s?nf(s):'<span class="z">—</span>'}</td>`;}).join("")+`</tr>`;
+    for(const met of M) h+=`<tr${met==="lost"?' class="sep"':""}><td class="lbl">${esc(D.labels[met])}</td>`+cols.map(c=>`<td class="${cls(c)}">${cell(met,c)}</td>`).join("")+`</tr>`;
+    h+=`<tr><td class="lbl">Сумма оплат</td>`+cols.map(c=>{const s=paySum(rows,pred(c)); return `<td class="${cls(c)}">${s?nf(s):'<span class="z">—</span>'}</td>`;}).join("")+`</tr>`;
   }
   $("mt").innerHTML=h+`</tbody>`;
   $("mt").querySelectorAll(".num").forEach(el=>el.onclick=()=>{ SEL=SEL===el.dataset.k?null:el.dataset.k; render(); });
   drill(rows);
+  conv(rows, mgrs);
+  plan();
+  days(rows);
+  $("foot").textContent=`Срез ${D.generated} МСК.`;
+}
 
-  // текст для треда
-  const tm=mgrs.length?mgrs:[];
-  $("txts").innerHTML=tm.map((m,i)=>{
-    const g=(met,b)=>cnt(rows,met,r=>r.m===m&&r.b===b);
-    const txt=[lbl,...TXT.map(met=>`${D.labels[met]}: ${g(met,"m")} меро, ${g(met,"c")} холод`)].join("\n");
-    return `<div class="txt"><b>${esc(m)}</b><button class="btn2" type="button" data-i="${i}">Копировать</button><pre>${esc(txt)}</pre></div>`;
-  }).join("")||`<p class="empty">Нет данных</p>`;
-  $("txts").querySelectorAll("button").forEach(b=>b.onclick=async()=>{
-    const pre=b.parentElement.querySelector("pre").textContent;
-    try{ await navigator.clipboard.writeText(pre); b.textContent="Скопировано"; setTimeout(()=>b.textContent="Копировать",1500);}catch(_){ b.textContent="Не удалось"; }
-  });
+const v=(rows,met,pred)=>met==="touches"?cnt(rows,"first",pred)+cnt(rows,"repeat",pred):cnt(rows,met,pred);
+const L=met=>D.labels[met]||met;
 
-  // по дням
-  const byDay=[...rows].sort((a,b)=>b.day.localeCompare(a.day)||a.m.localeCompare(b.m,"ru")||a.b.localeCompare(b.b));
-  let dh=`<thead><tr><th>Дата</th><th>Менеджер</th><th>База</th>`+M.map(m=>`<th class="n">${esc(D.labels[m])}</th>`).join("")+`</tr></thead><tbody>`;
+function conv(rows, mgrs){
+  const steps=(D.plan&&D.plan.conversions)||[];
+  const groups=mgrs.map(m=>({m,name:m})); if(mgrs.length>1) groups.push({m:"",name:"Все"});
+  let h=`<thead><tr><th>Шаг</th><th class="n">План</th>`+groups.map(g=>`<th class="n gap">${esc(g.name)}</th>`).join("")+`</tr></thead><tbody>`;
+  for(const st of steps){
+    h+=`<tr><td class="lbl">${esc(L(st.to))} / ${esc(L(st.from))}</td><td class="n pl">${st.plan!=null?st.plan+"%":"—"}</td>`+groups.map(g=>{
+      const p=r=>!g.m||r.m===g.m, a=v(rows,st.to,p), b=v(rows,st.from,p);
+      if(!b) return `<td class="n gap"><span class="z">—</span></td>`;
+      const pc=Math.round(a*1000/b)/10, c=st.plan!=null?(pc<st.plan?"bad":"ok"):"";
+      return `<td class="n gap"><span class="${c}">${String(pc).replace(".",",")}%</span> <span class="pl">${a}/${b}</span></td>`;
+    }).join("")+`</tr>`;
+  }
+  $("ct").innerHTML=steps.length&&groups.length?h+`</tbody>`:`<tr><td class="empty">Нет данных</td></tr>`;
+}
+
+function plan(){
+  // месяц — по дате «по»; факт — по вчера (для прошлых месяцев — весь месяц)
+  const t=$("fTo").value||D.today, mon=t.slice(0,7), yday=addDays(D.today,-1);
+  const upto=mon<D.today.slice(0,7)?mon+"-31":yday;
+  const wd=(D.workdays||[]).filter(d=>d.startsWith(mon)), done=wd.filter(d=>d<=upto).length;
+  const mp=((D.plan&&D.plan.months)||{})[mon]||{};
+  const rows=[]; for(const [day,rs] of Object.entries(D.days)) if(day.startsWith(mon)&&day<=upto) rs.forEach(r=>rows.push({day,...r}));
+  const mgrs=[...new Set(rows.map(r=>r.m).concat(Object.keys(mp)))].sort((a,b)=>a.localeCompare(b,"ru"));
+  const planned=new Set(Object.values(mp).flatMap(o=>Object.keys(o)));
+  const mets=["touches","replied","interest","meet_set","meet_done","kp","contract","payment"].filter(m=>!planned.size||planned.has(m)||["touches","meet_set","kp"].includes(m));
+  $("planHint").innerHTML=`${MNF[+mon.slice(5)-1]} ${mon.slice(0,4)} · факт по ${fdate(upto>D.today?D.today:upto)} · рабочих дней прошло ${done} из ${wd.length}. `+
+    `Прогноз — текущий темп × все рабочие дни месяца.`+(Object.keys(mp).length?"":` <b>План на месяц не задан</b> — заполните outbound_plan.json в репозитории.`);
+  const groups=mgrs.map(m=>({m,name:m})); if(mgrs.length>1) groups.push({m:"",name:"Команда"});
+  let h=`<thead><tr><th></th>`+groups.map(g=>`<th class="grp gap" colspan="3">${esc(g.name)}</th>`).join("")+`</tr><tr><th>Метрика</th>`+
+    groups.map(()=>`<th class="n sub gap">факт</th><th class="n sub">прогноз</th><th class="n sub">план</th>`).join("")+`</tr></thead><tbody>`;
+  for(const met of mets){
+    h+=`<tr><td class="lbl">${esc(L(met))}</td>`+groups.map(g=>{
+      const f=v(rows,met,r=>!g.m||r.m===g.m), fc=done?Math.round(f/done*wd.length):f;
+      const pl=g.m?(mp[g.m]||{})[met]:(Object.values(mp).some(o=>o[met]!=null)?Object.values(mp).reduce((s,o)=>s+(o[met]||0),0):null);
+      const c=pl?(fc<pl*0.9?"bad":fc>=pl?"ok":""):"";
+      return `<td class="n gap">${nf(f)}</td><td class="n"><span class="${c}">${nf(fc)}</span>${pl?`<span class="pl"> ${Math.round(fc*100/pl)}%</span>`:""}</td><td class="n pl">${pl!=null?nf(pl):"—"}</td>`;
+    }).join("")+`</tr>`;
+  }
+  $("pt").innerHTML=mgrs.length?h+`</tbody>`:`<tr><td class="empty">Нет данных за месяц</td></tr>`;
+}
+const MNF=["Январь","Февраль","Март","Апрель","Май","Июнь","Июль","Август","Сентябрь","Октябрь","Ноябрь","Декабрь"];
+
+function recs(){
+  const R=D.recs||{items:[]};
+  $("recSrc").textContent=R.source==="ai"?"ИИ":"по правилам";
+  $("recHint").textContent=R.month?`По итогам ${fdate(R.upto)} за ${MNF[+R.month.slice(5)-1].toLowerCase()}. Обновляются вместе с отчётом.`:"";
+  $("recs").innerHTML=(R.items||[]).map(x=>`<li>${esc(x)}</li>`).join("")||`<li class="muted">Отклонений не найдено${R.source==="rules"?" (для точных рекомендаций задайте план)":""}.</li>`;
+}
+
+function days(rows){
+  const dm=$("dMgr").value, db=$("dBase").value;
+  const byDay=rows.filter(r=>(!dm||r.m===dm)&&(!db||r.b===db)).sort((a,b)=>b.day.localeCompare(a.day)||a.m.localeCompare(b.m,"ru")||a.b.localeCompare(b.b));
+  const f=$("fFrom").value, t=$("fTo").value, wdn=(D.workdays||[]).filter(d=>d>=f&&d<=t&&d<=D.today).length;
+  let dh=`<thead><tr><th>Дата</th><th>Менеджер</th><th>База</th>`+M.map(m=>`<th class="n">${esc(L(m))}</th>`).join("")+`</tr></thead><tbody>`;
   dh+=byDay.map(r=>`<tr><td>${fdate(r.day)}${r.day===D.today?'<span class="today">сегодня</span>':""}</td><td>${esc(r.m)}</td><td>${r.b==="m"?"Мероприятия":"Холодная база"}</td>`+
     M.map(m=>{const n=(r.v[m]||[]).length; return `<td class="n">${n||'<span class="z">·</span>'}</td>`;}).join("")+`</tr>`).join("")||`<tr><td class="empty" colspan="16">Нет данных</td></tr>`;
+  if(byDay.length){
+    const tot=m=>cnt(byDay,m);
+    dh+=`<tr class="sep"><td class="lbl" colspan="3">Итого</td>`+M.map(m=>`<td class="n all">${nf(tot(m))}</td>`).join("")+`</tr>`;
+    dh+=`<tr class="avg"><td colspan="3">Среднее в рабочий день (${wdn})</td>`+M.map(m=>`<td class="n">${wdn?String(Math.round(tot(m)*10/wdn)/10).replace(".",","):"—"}</td>`).join("")+`</tr>`;
+  }
   $("dt").innerHTML=dh+`</tbody>`;
-  $("foot").textContent=`Срез ${D.generated} МСК.`;
 }
 
 function drill(rows){
@@ -448,7 +526,7 @@ function method(){
   <p><b>Первичные</b> — исходящее сообщение менеджера, если раньше исходящих по сделке и её контактам не было ни разу.</p>
   <p><b>Повторные</b> — исходящее менеджера по сделке, у которой исходящие уже были и которая на начало дня стояла на этапе ${esc(e)}. Те, с кем идут переговоры, не считаются.</p>
   <p><b>Ответили</b> — входящее сообщение по сделке, стоявшей на начало дня на этапе ${esc(e)}. Учитываются все ответы, включая отказы и «давайте позже».</p>
-  <p>Сообщения роботов и салесботов не считаются.</p>
+  <p>Касание — исходящее сообщение (Wazzup и другие чаты) или письмо. Сообщения из Wazzup приходят в amo без автора, поэтому менеджер определяется по ответственному за сделку.</p>
   <h3>Этапы</h3>
   <p><b>Проявили интерес</b> — переход с этапа ${esc(e)} на любой этап дальше, кроме «Отказа».</p>
   <p>Сделка попала на этап <b>впервые</b>, повторные заходы не считаются:
@@ -456,6 +534,7 @@ function method(){
   активация — «${esc(s.activation)}», пополнение — «${esc(s.topup)}», оплата — «${esc(s.payment)}».</p>
   <p><b>Отказы</b> — переход в «Отказ». <b>Заведено новых</b> — сделки, созданные самим ответственным, и сделки, которые он сам вернул из «Отказа» или из другой воронки. Сделки, назначенные кем-то другим, не считаются.</p>
   <h3>Период</h3>
+  <p><b>Конверсии</b> — отношение сумм за период. <b>Прогноз</b> — факт месяца по вчерашний день ÷ прошедшие рабочие дни × все рабочие дни месяца (производственный календарь РФ).</p>
   <p>Каждая сделка считается один раз за день. За период из нескольких дней числа складываются по дням, как в ежедневных отчётах менеджеров: если по сделке писали в понедельник и во вторник, это два касания.</p>`;
 }
 })();

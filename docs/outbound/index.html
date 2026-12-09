@@ -236,6 +236,10 @@ td.n,th.n{text-align:right}
 .src{display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:1px 8px;background:var(--tag-bg);color:var(--tag-tx);margin-left:6px;vertical-align:middle}
 .dfil{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 12px}
 .mt tr.avg td{color:var(--text-2);font-style:italic}
+.exp{display:flex;gap:8px;margin-left:auto}
+.exp button{font:inherit;font-size:13px;font-weight:600;border:1px solid var(--line);background:var(--surface);color:var(--text);border-radius:10px;padding:7px 12px;cursor:pointer}
+.exp button:hover{border-color:var(--navy)}
+.man td.c{color:var(--text-2);font-size:12.5px}
 .today{display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:1px 8px;background:#fff4d6;color:#7a5a00;margin-left:6px}
 </style>
 </head>
@@ -267,6 +271,7 @@ td.n,th.n{text-align:right}
     <label class="f">с <input type="date" id="fFrom"></label>
     <label class="f">по <input type="date" id="fTo"></label>
     <label class="f">Менеджер <select id="fMgr"></select></label>
+    <div class="exp"><button type="button" id="expMd" title="Отчёт за выбранный период в Markdown — для разбора в нейросети">Выгрузить отчёт</button><button type="button" id="expCopy">Скопировать</button></div>
   </div>
 
   <div class="kpis k6" id="kpis"></div>
@@ -285,7 +290,7 @@ td.n,th.n{text-align:right}
 
   <section class="card">
     <h2>Конверсии</h2>
-    <p class="hint">За выбранный период. Красным — ниже плана.</p>
+    <p class="hint" id="convHint">За выбранный период. Плановый CR — из листа «План». Красным — хуже плана (для отказов — выше плана), зелёным — в плане.</p>
     <div class="tbl-wrap"><table class="mt" id="ct"></table></div>
   </section>
 
@@ -295,6 +300,11 @@ td.n,th.n{text-align:right}
     <div class="drill" id="drill" hidden></div>
   </section>
 
+
+  <section class="card">
+    <div class="card-head"><div><h2>Ручной ввод</h2><p class="hint" id="manHint"></p></div></div>
+    <div class="tbl-wrap"><table class="mt man" id="mant"></table></div>
+  </section>
 
   <section class="card">
     <h2>По дням</h2>
@@ -364,6 +374,7 @@ function start(d){
   $("sub").textContent=`Воронка ${D.pipeline} · данные с ${fdate(D.from)} · срез ${D.generated} (МСК)`;
   $("status").innerHTML=`<span>Обновляется в 08:20 и 15:20 МСК</span>`+
     (ST&&!ST.ok?`<span class="bad">⚠ ${esc(ST.message)} (${esc(ST.at)})</span>`:"")+
+    (D.notes||[]).map(n=>`<span class="bad">⚠ ${esc(n)}</span>`).join("")+
     `<a class="btnr" href="${RUN_URL}" target="_blank" rel="noopener" title="Откроется GitHub: нажмите «Run workflow»">Обновить данные</a>`;
   $("status").hidden=false;
   const mgrs=[...new Set(Object.values(D.days).flat().map(r=>r.m))].sort((a,b)=>a.localeCompare(b,"ru"));
@@ -375,6 +386,10 @@ function start(d){
   document.querySelectorAll("#preset button").forEach(b=>b.onclick=()=>preset(b.dataset.p));
   ["fFrom","fTo","fMgr"].forEach(id=>$(id).onchange=()=>{ markPreset(null); SEL=null; render(); });
   method();
+  $("expMd").onclick=()=>{ const t=exportMd(), a=document.createElement("a");
+    a.href=URL.createObjectURL(new Blob([t],{type:"text/markdown;charset=utf-8"}));
+    a.download=`outbound_${$("fFrom").value}_${$("fTo").value}.md`; document.body.appendChild(a); a.click(); a.remove(); };
+  $("expCopy").onclick=async()=>{ const b=$("expCopy"); try{ await navigator.clipboard.writeText(exportMd()); b.textContent="Скопировано"; }catch(_){ b.textContent="Не удалось"; } setTimeout(()=>b.textContent="Скопировать",1500); };
   preset("yday");
 }
 function preset(p){
@@ -437,6 +452,7 @@ function render(){
   drill(rows);
   conv(rows, mgrs);
   plan();
+  manual();
   days(rows);
   $("foot").textContent=`Срез ${D.generated} МСК.`;
 }
@@ -444,45 +460,98 @@ function render(){
 const v=(rows,met,pred)=>met==="touches"?cnt(rows,"first",pred)+cnt(rows,"repeat",pred):cnt(rows,met,pred);
 const L=met=>D.labels[met]||met;
 
-function conv(rows, mgrs){
-  const steps=(D.plan&&D.plan.conversions)||[];
+const planTxt=c=>c.min===c.max?`${fmtp(c.min)}%`:`${fmtp(c.min)}–${fmtp(c.max)}%`;
+const fmtp=x=>String(Math.round(x*10)/10).replace(".",",");
+function convData(rows, mgrs){
+  const steps=(D.plan&&D.plan.conv)||[];
   const groups=mgrs.map(m=>({m,name:m})); if(mgrs.length>1) groups.push({m:"",name:"Все"});
-  let h=`<thead><tr><th>Шаг</th><th class="n">План</th>`+groups.map(g=>`<th class="n gap">${esc(g.name)}</th>`).join("")+`</tr></thead><tbody>`;
-  for(const st of steps){
-    h+=`<tr><td class="lbl">${esc(L(st.to))} / ${esc(L(st.from))}</td><td class="n pl">${st.plan!=null?st.plan+"%":"—"}</td>`+groups.map(g=>{
-      const p=r=>!g.m||r.m===g.m, a=v(rows,st.to,p), b=v(rows,st.from,p);
-      if(!b) return `<td class="n gap"><span class="z">—</span></td>`;
-      const pc=Math.round(a*1000/b)/10, c=st.plan!=null?(pc<st.plan?"bad":"ok"):"";
-      return `<td class="n gap"><span class="${c}">${String(pc).replace(".",",")}%</span> <span class="pl">${a}/${b}</span></td>`;
-    }).join("")+`</tr>`;
+  return {groups, steps:steps.map(st=>({st, cells:groups.map(g=>{
+    const p=r=>!g.m||r.m===g.m, a=v(rows,st.to,p), b=v(rows,st.from,p);
+    if(!b) return null;
+    const pc=Math.round(a*1000/b)/10, lostStep=st.to==="lost";
+    const st2=lostStep?(pc>st.max?"bad":"ok"):(pc<st.min?"bad":"ok");
+    return {a,b,pc,cls:st2};
+  })}))};
+}
+function conv(rows, mgrs){
+  const {groups,steps}=convData(rows,mgrs);
+  let h=`<thead><tr><th>Шаг</th><th class="n">План CR</th>`+groups.map(g=>`<th class="n gap">${esc(g.name)}</th>`).join("")+`</tr></thead><tbody>`;
+  for(const {st,cells} of steps){
+    h+=`<tr><td class="lbl">${esc(L(st.to))} / ${esc(L(st.from))}</td><td class="n pl">${planTxt(st)}</td>`+cells.map(c=>
+      c?`<td class="n gap"><span class="${c.cls}">${fmtp(c.pc)}%</span> <span class="pl">${c.a}/${c.b}</span></td>`:`<td class="n gap"><span class="z">—</span></td>`).join("")+`</tr>`;
   }
-  $("ct").innerHTML=steps.length&&groups.length?h+`</tbody>`:`<tr><td class="empty">Нет данных</td></tr>`;
+  $("ct").innerHTML=steps.length&&groups.length?h+`</tbody>`:`<tr><td class="empty">${steps.length?"Нет данных":"План не загружен — проверьте доступ к таблице плана"}</td></tr>`;
 }
 
-function plan(){
-  // месяц — по дате «по»; факт — по вчера (для прошлых месяцев — весь месяц)
+function planData(){
   const t=$("fTo").value||D.today, mon=t.slice(0,7), yday=addDays(D.today,-1);
   const upto=mon<D.today.slice(0,7)?mon+"-31":yday;
   const wd=(D.workdays||[]).filter(d=>d.startsWith(mon)), done=wd.filter(d=>d<=upto).length;
-  const mp=((D.plan&&D.plan.months)||{})[mon]||{};
+  const pc=(D.plan&&D.plan.counts)||{};
   const rows=[]; for(const [day,rs] of Object.entries(D.days)) if(day.startsWith(mon)&&day<=upto) rs.forEach(r=>rows.push({day,...r}));
-  const mgrs=[...new Set(rows.map(r=>r.m).concat(Object.keys(mp)))].sort((a,b)=>a.localeCompare(b,"ru"));
-  const planned=new Set(Object.values(mp).flatMap(o=>Object.keys(o)));
-  const mets=["touches","replied","interest","meet_set","meet_done","kp","contract","payment"].filter(m=>!planned.size||planned.has(m)||["touches","meet_set","kp"].includes(m));
-  $("planHint").innerHTML=`${MNF[+mon.slice(5)-1]} ${mon.slice(0,4)} · факт по ${fdate(upto>D.today?D.today:upto)} · рабочих дней прошло ${done} из ${wd.length}. `+
-    `Прогноз — текущий темп × все рабочие дни месяца.`+(Object.keys(mp).length?"":` <b>План на месяц не задан</b> — заполните outbound_plan.json в репозитории.`);
-  const groups=mgrs.map(m=>({m,name:m})); if(mgrs.length>1) groups.push({m:"",name:"Команда"});
-  let h=`<thead><tr><th></th>`+groups.map(g=>`<th class="grp gap" colspan="3">${esc(g.name)}</th>`).join("")+`</tr><tr><th>Метрика</th>`+
-    groups.map(()=>`<th class="n sub gap">факт</th><th class="n sub">прогноз</th><th class="n sub">план</th>`).join("")+`</tr></thead><tbody>`;
-  for(const met of mets){
-    h+=`<tr><td class="lbl">${esc(L(met))}</td>`+groups.map(g=>{
-      const f=v(rows,met,r=>!g.m||r.m===g.m), fc=done?Math.round(f/done*wd.length):f;
-      const pl=g.m?(mp[g.m]||{})[met]:(Object.values(mp).some(o=>o[met]!=null)?Object.values(mp).reduce((s,o)=>s+(o[met]||0),0):null);
-      const c=pl?(fc<pl*0.9?"bad":fc>=pl?"ok":""):"";
-      return `<td class="n gap">${nf(f)}</td><td class="n"><span class="${c}">${nf(fc)}</span>${pl?`<span class="pl"> ${Math.round(fc*100/pl)}%</span>`:""}</td><td class="n pl">${pl!=null?nf(pl):"—"}</td>`;
-    }).join("")+`</tr>`;
+  const mgrs=[...new Set(rows.map(r=>r.m))].sort((a,b)=>a.localeCompare(b,"ru"));
+  const mets=["new","touches","replied","interest","meet_set","meet_done","kp","contract","activation","payment","lost"].filter(m=>pc[m]!=null||["touches","replied","meet_set","kp"].includes(m));
+  const groups=mgrs.map(m=>({m,name:m,k:1})); if(mgrs.length>1) groups.push({m:"",name:"Команда",k:mgrs.length});
+  const cells=mets.map(met=>({met, g:groups.map(g=>{
+    const f=v(rows,met,r=>!g.m||r.m===g.m), fc=done?Math.round(f/done*wd.length):f, pl=pc[met]!=null?pc[met]*g.k:null;
+    const cls=pl?(met==="lost"?"":(fc<pl*0.9?"bad":fc>=pl?"ok":"")):"";
+    return {f,fc,pl,cls};
+  })}));
+  return {mon,upto,wd,done,groups,cells,has:Object.keys(pc).length>0};
+}
+function plan(){
+  const P=planData();
+  $("planHint").innerHTML=`${MNF[+P.mon.slice(5)-1]} ${P.mon.slice(0,4)} · факт по ${fdate(P.upto>D.today?D.today:P.upto)} · рабочих дней прошло ${P.done} из ${P.wd.length}. `+
+    `Прогноз — текущий темп × все рабочие дни месяца. План — на одного менеджера в месяц, у команды — × число менеджеров.`+
+    (P.has?` <a href="${esc(D.sheet)}" target="_blank" rel="noopener">Изменить план</a>`:` <b>План не загружен.</b>`);
+  let h=`<thead><tr><th></th>`+P.groups.map(g=>`<th class="grp gap" colspan="3">${esc(g.name)}</th>`).join("")+`</tr><tr><th>Метрика</th>`+
+    P.groups.map(()=>`<th class="n sub gap">факт</th><th class="n sub">прогноз</th><th class="n sub">план</th>`).join("")+`</tr></thead><tbody>`;
+  for(const {met,g} of P.cells){
+    h+=`<tr><td class="lbl">${esc(L(met))}</td>`+g.map(c=>`<td class="n gap">${nf(c.f)}</td><td class="n"><span class="${c.cls}">${nf(c.fc)}</span>${c.pl?`<span class="pl"> ${Math.round(c.fc*100/c.pl)}%</span>`:""}</td><td class="n pl">${c.pl!=null?nf(c.pl):"—"}</td>`).join("")+`</tr>`;
   }
-  $("pt").innerHTML=mgrs.length?h+`</tbody>`:`<tr><td class="empty">Нет данных за месяц</td></tr>`;
+  $("pt").innerHTML=P.groups.length?h+`</tbody>`:`<tr><td class="empty">Нет данных за месяц</td></tr>`;
+}
+
+function manRows(){
+  const f=$("fFrom").value, t=$("fTo").value, mg=$("fMgr").value;
+  return (D.manual||[]).filter(x=>x.d>=f&&x.d<=t&&(!mg||x.m===mg));
+}
+function manual(){
+  const R=manRows();
+  $("manHint").innerHTML=`Показатели, которых нет в amo (например, повторные встречи). Вносятся в лист «Ручной ввод» <a href="${esc(D.sheet)}" target="_blank" rel="noopener">таблицы</a>: дата, менеджер, показатель, количество, комментарий. Попадают в отчёт при обновлении.`;
+  const keys=[...new Set(R.map(x=>x.k))].sort((a,b)=>a.localeCompare(b,"ru")), mgrs=[...new Set(R.map(x=>x.m))].sort((a,b)=>a.localeCompare(b,"ru"));
+  if(!R.length){ $("mant").innerHTML=`<tr><td class="empty">За выбранный период ручных записей нет</td></tr>`; return; }
+  let h=`<thead><tr><th>Показатель</th>`+mgrs.map(m=>`<th class="n gap">${esc(m)}</th>`).join("")+(mgrs.length>1?`<th class="n gap">Все</th>`:"")+`</tr></thead><tbody>`;
+  const sum=(k,m)=>R.filter(x=>x.k===k&&(!m||x.m===m)).reduce((s,x)=>s+(x.n||0),0);
+  for(const k of keys) h+=`<tr><td class="lbl">${esc(k)}</td>`+mgrs.map(m=>`<td class="n gap">${nf(sum(k,m))}</td>`).join("")+(mgrs.length>1?`<td class="n gap all">${nf(sum(k,""))}</td>`:"")+`</tr>`;
+  h+=`<tr class="sep"><td class="lbl" colspan="${mgrs.length+(mgrs.length>1?2:1)}">Записи</td></tr>`;
+  h+=R.slice().sort((a,b)=>b.d.localeCompare(a.d)).map(x=>`<tr><td>${fdate(x.d)} · ${esc(x.m)} · ${esc(x.k)}: ${nf(x.n)}</td><td class="c" colspan="${mgrs.length+(mgrs.length>1?1:0)}">${esc(x.c||"")}</td></tr>`).join("");
+  $("mant").innerHTML=h+`</tbody>`;
+}
+
+function exportMd(){
+  const rows=rowsIn(), f=$("fFrom").value, t=$("fTo").value, mg=$("fMgr").value;
+  const mgrs=[...new Set(rows.map(r=>r.m))].sort((a,b)=>a.localeCompare(b,"ru"));
+  const tbl=(head,body)=>`| ${head.join(" | ")} |\n|${head.map((_,i)=>i?"---:":"---").join("|")}|\n`+body.map(r=>`| ${r.join(" | ")} |`).join("\n")+"\n";
+  let o=`# Отчёт Outbound: ${f===t?fdate(f):fdate(f)+" – "+fdate(t)}\n\n`;
+  o+=`Воронка ${D.pipeline}${(D.extra||[]).length?" + "+D.extra.join(", ")+" (касания, ответы, новые; база меро)":""}. Менеджер: ${mg||"все"}. Срез ${D.generated} МСК.\n\n`;
+  o+=`## Показатели по менеджерам\n\n`;
+  const cols=[]; mgrs.forEach(m=>[["m","меро"],["c","холод"],["","всего"]].forEach(([b,bl])=>cols.push({m,b,h:`${m} · ${bl}`})));
+  if(mgrs.length>1) cols.push({m:"",b:"",h:"Все"});
+  o+=tbl(["Метрика",...cols.map(c=>c.h)], M.map(met=>[L(met),...cols.map(c=>cnt(rows,met,r=>(!c.m||r.m===c.m)&&(!c.b||r.b===c.b)))]));
+  const C=convData(rows,mgrs);
+  if(C.steps.length){ o+=`\n## Конверсии за период\n\n`;
+    o+=tbl(["Шаг","План CR",...C.groups.map(g=>g.name)], C.steps.map(({st,cells})=>[`${L(st.to)} / ${L(st.from)}`,planTxt(st),...cells.map(c=>c?`${fmtp(c.pc)}% (${c.a}/${c.b})${c.cls==="bad"?" ⚠ хуже плана":""}`:"—")])); }
+  const P=planData();
+  o+=`\n## План и прогноз: ${MNF[+P.mon.slice(5)-1]} ${P.mon.slice(0,4)}\n\nФакт по ${fdate(P.upto>D.today?D.today:P.upto)}, рабочих дней прошло ${P.done} из ${P.wd.length}. Прогноз — текущий темп × все рабочие дни месяца. План — на менеджера в месяц.\n\n`;
+  o+=tbl(["Метрика",...P.groups.flatMap(g=>[`${g.name}: факт`,"прогноз","план"])], P.cells.map(({met,g})=>[L(met),...g.flatMap(c=>[c.f,c.fc+(c.pl?` (${Math.round(c.fc*100/c.pl)}%)`:""),c.pl??"—"])]));
+  const R=manRows();
+  if(R.length){ o+=`\n## Ручной ввод\n\n`+tbl(["Дата","Менеджер","Показатель","Кол-во","Комментарий"], R.map(x=>[fdate(x.d),x.m,x.k,x.n,x.c||""])); }
+  o+=`\n## По дням\n\n`+tbl(["Дата","Менеджер","База",...M.map(L)], [...rows].sort((a,b)=>a.day.localeCompare(b.day)||a.m.localeCompare(b.m,"ru")).map(r=>[fdate(r.day),r.m,r.b==="m"?"Мероприятия":"Холод",...M.map(m=>(r.v[m]||[]).length)]));
+  const RC=D.recs||{};
+  if((RC.items||[]).length) o+=`\n## Автоматические замечания (${RC.source==="ai"?"ИИ":"по правилам"}, месяц по ${fdate(RC.upto)})\n\n`+RC.items.map(x=>`- ${x}`).join("\n")+"\n";
+  o+=`\n## Как считается\n\n`+$("method").innerText.trim()+"\n";
+  return o;
 }
 const MNF=["Январь","Февраль","Март","Апрель","Май","Июнь","Июль","Август","Сентябрь","Октябрь","Ноябрь","Декабрь"];
 
@@ -519,22 +588,25 @@ function drill(rows){
 }
 
 function method(){
-  const s=D.stages, e=D.early.join(", ");
+  const s=D.stages, e=D.early.join(", "), x=(D.extra||[]).join(", ");
   $("method").innerHTML=`
-  <p><b>База</b> — поле сделки «Источник»: «Мероприятия» → меро, всё остальное → холод. <b>Менеджер</b> — ответственный по сделке.</p>
+  <p><b>База</b> — поле сделки «Источник»: «Мероприятия» → меро, всё остальное → холод. Сделки воронки «${esc(x||"Мероприятия")}» — всегда меро. <b>Менеджер</b> — ответственный по сделке.</p>
+  <p><b>Воронки.</b> Всё считается по воронке ${esc(D.pipeline)}. Из воронки «${esc(x||"Мероприятия")}» берутся только новые сделки, касания и ответы по сделкам менеджеров Outbound: там менеджеры собирают обратную связь.</p>
+  <p><b>Неразобранное</b> — служебный этап amo, куда сделки попадают автоматически (из форм, почты, мессенджеров), пока их не приняли в работу. Для отчёта это ранний этап, как «Холодная база».</p>
+  <h3>Новые</h3>
+  <p><b>Заведено новых</b> — сделка попала в базу менеджера: создана в воронке, переведена в неё из другой воронки (например, из «Предоттока»), возвращена из «Отказа» или назначена на менеджера сменой ответственного. Кто это сделал, не важно: учитываются и сделки, которые распределил руководитель.</p>
   <h3>Касания и ответы</h3>
-  <p><b>Первичные</b> — исходящее сообщение менеджера, если раньше исходящих по сделке и её контактам не было ни разу.</p>
-  <p><b>Повторные</b> — исходящее менеджера по сделке, у которой исходящие уже были и которая на начало дня стояла на этапе ${esc(e)}. Те, с кем идут переговоры, не считаются.</p>
-  <p><b>Ответили</b> — входящее сообщение по сделке, стоявшей на начало дня на этапе ${esc(e)}. Учитываются все ответы, включая отказы и «давайте позже».</p>
-  <p>Касание — исходящее сообщение (Wazzup и другие чаты), письмо или звонок; ответ — входящее сообщение, письмо или звонок. Сообщения из Wazzup приходят в amo без автора, поэтому менеджер определяется по ответственному за сделку.</p>
-  <h3>Этапы</h3>
+  <p><b>Касание</b> — исходящее сообщение (Wazzup и другие чаты), письмо или звонок. <b>Ответ</b> — входящее сообщение, письмо или звонок. Сообщения Wazzup приходят в amo без автора, поэтому менеджер определяется по ответственному за сделку.</p>
+  <p><b>Первичные</b> — первое касание после того, как сделка попала в базу менеджера (создание, перевод в воронку, возврат из отказа, назначение). Касания других менеджеров до этого момента не учитываются.</p>
+  <p><b>Повторные</b> — следующие касания по сделке, которая на начало дня стоит на раннем этапе: ${esc(e)}; в «${esc(x||"Мероприятиях")}» — на любом открытом этапе. Те, с кем идут переговоры, не считаются.</p>
+  <p><b>Ответили</b> — ответ по сделке, которая на начало дня стоит на раннем этапе. Учитываются все ответы, включая отказы и «давайте позже».</p>
+  <h3>Этапы (только ${esc(D.pipeline)})</h3>
   <p><b>Проявили интерес</b> — переход с этапа ${esc(e)} на любой этап дальше, кроме «Отказа».</p>
   <p>Сделка попала на этап <b>впервые</b>, повторные заходы не считаются:
   встреча назначена — «${esc(s.meet_set)}», проведена — «${esc(s.meet_done)}», КП — «${esc(s.kp)}», договор — «${esc(s.contract)}»,
-  активация — «${esc(s.activation)}», пополнение — «${esc(s.topup)}», оплата — «${esc(s.payment)}».</p>
-  <p><b>Отказы</b> — переход в «Отказ». <b>Заведено новых</b> — сделки, созданные самим ответственным, и сделки, которые он сам вернул из «Отказа» или из другой воронки. Сделки, назначенные кем-то другим, не считаются.</p>
-  <h3>Период</h3>
-  <p><b>Конверсии</b> — отношение сумм за период. <b>Прогноз</b> — факт месяца по вчерашний день ÷ прошедшие рабочие дни × все рабочие дни месяца (производственный календарь РФ).</p>
+  активация — «${esc(s.activation)}», пополнение — «${esc(s.topup)}», оплата — «${esc(s.payment)}». <b>Отказы</b> — переход в «Отказ».</p>
+  <h3>План, конверсии, период</h3>
+  <p><b>План</b> и плановые CR — из <a href="${esc(D.sheet)}" target="_blank" rel="noopener">таблицы</a>, лист «План»: количество на одного менеджера в месяц, CR — от предыдущей строки, «Отказ» — от ответивших. <b>Прогноз</b> — факт месяца по вчерашний день ÷ прошедшие рабочие дни × все рабочие дни месяца (производственный календарь РФ).</p>
   <p>Каждая сделка считается один раз за день. За период из нескольких дней числа складываются по дням, как в ежедневных отчётах менеджеров: если по сделке писали в понедельник и во вторник, это два касания.</p>`;
 }
 })();
